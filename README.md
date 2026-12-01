@@ -65,6 +65,9 @@ The project was built to solve a common everyday problem: transferring files bet
 - **Multi-file Upload** — Select or drop multiple files at once
 - **One-click Download** — Tap the ⬇️ button on any file to download it instantly
 - **File Delete** — Remove files remotely from either device
+- **Text Sharing** — Paste into the Share Text field to send immediately, or type and select Send text. Connected devices receive the latest text live, can copy it, or clear it on all devices with Clear text.
+
+Shared text is kept in server memory until replaced or the server stops. Anyone who can access the app can read it; the file expiry setting does not apply to text.
 
 ### New in v2
 
@@ -173,6 +176,7 @@ python server.py --port 8080
 |PC → Phone   |Drop a file on the desktop browser → tap ⬇️ on phone                     |
 |Phone → PC   |Tap “Browse Files” on phone → select file → file appears on PC instantly|
 |Upload folder|Drag any folder onto the drop zone → auto-zipped and uploaded           |
+|Share text   |Paste into Share Text → copy it from Shared text on the other device     |
 |Set expiry   |Choose expiry time from the dropdown before uploading                   |
 |Delete file  |Tap 🗑️ on either device                                                  |
 

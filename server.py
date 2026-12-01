@@ -28,7 +28,8 @@ except ImportError:
 PORT           = 5000
 HOTSPOT_SSID   = "DropBeam"
 HOTSPOT_PASS   = "dropbeam123"
-UPLOAD_DIR     = Path(__file__).parent / "uploads"
+APP_DIR        = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+UPLOAD_DIR     = APP_DIR / "uploads"
 META_FILE      = UPLOAD_DIR / ".meta.json"   # expiry + original names store
 MAX_MB         = 2048
 DEFAULT_EXPIRY = 0    # minutes; 0 = disabled. Overridable via --expiry flag
@@ -92,6 +93,9 @@ def meta_all() -> dict:
 
 _sse_clients = []  # type: List[queue.Queue]
 _sse_lock = threading.Lock()
+_text_lock = threading.Lock()
+_shared_text = {"text": "", "revision": 0}
+MAX_TEXT_LENGTH = 100000
 
 def sse_subscribe() -> queue.Queue:
     q = queue.Queue(maxsize=20)
@@ -124,6 +128,7 @@ def sse_broadcast(event_type: str, payload: Optional[dict] = None):
 def sse_stream():
     """SSE endpoint — each browser tab connects here and receives live events."""
     q = sse_subscribe()
+    q.put_nowait(": connected\n\n")
     def stream():
         # send a heartbeat comment every 20s to keep connections alive
         try:
@@ -261,6 +266,31 @@ def upload():
     # Push real-time update to ALL connected browsers
     sse_broadcast("uploaded", {"files": uploaded})
     return jsonify({"success": True, "files": uploaded})
+
+@app.route("/text", methods=["GET", "POST", "DELETE"])
+def share_text():
+    if request.method == "DELETE":
+        with _text_lock:
+            _shared_text["text"] = ""
+            _shared_text["revision"] += 1
+            snapshot = dict(_shared_text)
+            sse_broadcast("text", snapshot)
+        return jsonify(snapshot)
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        text = data.get("text") if isinstance(data, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            return jsonify({"error": "Text is required"}), 400
+        if len(text) > MAX_TEXT_LENGTH:
+            return jsonify({"error": "Text exceeds 100,000 characters"}), 400
+        with _text_lock:
+            _shared_text["text"] = text
+            _shared_text["revision"] += 1
+            snapshot = dict(_shared_text)
+            sse_broadcast("text", snapshot)
+        return jsonify(snapshot)
+    with _text_lock:
+        return jsonify(dict(_shared_text))
 
 @app.route("/files")
 def list_files():
@@ -477,6 +507,17 @@ header{display:flex;align-items:center;justify-content:space-between;
 .count-badge{font-family:var(--mono);font-size:.62rem;border:1px solid var(--border);
   border-radius:6px;padding:3px 9px;color:var(--accent)}
 .panel-body{padding:18px}
+.text-panel{margin-bottom:18px}
+.text-field{display:block;width:100%;min-height:90px;resize:vertical;padding:12px;
+  background:var(--surface2);border:1px solid var(--border);border-radius:8px;
+  color:var(--text);font:0.8rem/1.5 var(--mono)}
+.text-field:focus{outline:1px solid var(--accent)}
+.text-label{display:block;font-family:var(--mono);font-size:.68rem;color:var(--muted);margin:14px 0 7px}
+.text-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+.text-btn{padding:9px 14px;border:1px solid var(--accent);border-radius:6px;
+  background:transparent;color:var(--accent);font:600 .72rem var(--mono);cursor:pointer}
+.text-btn:hover{background:rgba(0,200,130,0.12)}
+.text-btn:disabled{opacity:.5;cursor:default}
 
 /* ── Drop zone ── */
 .drop-zone{position:relative;border:1.5px dashed rgba(0,200,130,0.25);border-radius:14px;
@@ -638,6 +679,20 @@ header{display:flex;align-items:center;justify-content:space-between;
 
   <div class="grid">
     <div>
+      <div class="panel text-panel">
+        <div class="panel-header"><span class="panel-title">Share Text</span></div>
+        <div class="panel-body">
+          <label class="text-label" for="textInput">Paste text to share</label>
+          <textarea class="text-field" id="textInput" maxlength="100000" placeholder="Paste or type text here"></textarea>
+          <div class="text-actions">
+            <button class="text-btn" id="sendTextBtn" type="button">Send text</button>
+            <button class="text-btn" id="clearTextBtn" type="button" disabled>Clear text</button>
+          </div>
+          <label class="text-label" for="receivedText">Shared text</label>
+          <textarea class="text-field" id="receivedText" readonly placeholder="Shared text appears here"></textarea>
+          <div class="text-actions"><button class="text-btn" id="copyTextBtn" type="button" disabled>Copy text</button></div>
+        </div>
+      </div>
       <div class="panel">
         <div class="panel-header">
           <span class="panel-title">Upload Files</span>
@@ -717,6 +772,7 @@ let expiryOn    = false;
 let expiryMin   = 30;
 let fileCache   = [];   // latest known file list
 let sseConn     = null;
+let textRevision = -1;
 
 /* ═══════════════════════════════════════════════════════════════
    INIT
@@ -781,12 +837,17 @@ function connectSSE() {
 
   sseConn.onopen = () => {
     document.getElementById('liveStatus').textContent = 'live';
+    textRevision = -1;
+    loadSharedText();
   };
 
   sseConn.onmessage = (e) => {
     const msg = JSON.parse(e.data);
 
-    if (msg.type === 'uploaded') {
+    if (msg.type === 'text') {
+      showSharedText(msg);
+    }
+    else if (msg.type === 'uploaded') {
       // Add new files to the top of the list (no full reload needed)
       msg.files.forEach(f => {
         fileCache = fileCache.filter(x => x.id !== f.id);
@@ -812,6 +873,86 @@ function connectSSE() {
     setTimeout(connectSSE, 3000);
   };
 }
+
+function showSharedText(data) {
+  if (data.revision <= textRevision) return;
+  textRevision = data.revision;
+  document.getElementById('receivedText').value = data.text;
+  document.getElementById('copyTextBtn').disabled = !data.text;
+  updateClearTextButton();
+}
+
+async function loadSharedText() {
+  try {
+    const response = await fetch('/text');
+    if (response.ok) showSharedText(await response.json());
+  } catch (error) { console.error('load text', error); }
+}
+
+async function sendText() {
+  const input = document.getElementById('textInput');
+  const text = input.value;
+  if (!text.trim()) { toast('Enter text to share', 'warn'); return; }
+  try {
+    const response = await fetch('/text', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not share text');
+    showSharedText(result);
+    if (input.value === text) input.value = '';
+    updateClearTextButton();
+    toast('Text shared', 'ok');
+  } catch (error) { toast(error.message || 'Could not share text', 'err'); }
+}
+
+async function clearText() {
+  const input = document.getElementById('textInput');
+  if (!document.getElementById('receivedText').value) {
+    input.value = '';
+    updateClearTextButton();
+    return;
+  }
+  try {
+    const response = await fetch('/text', {method: 'DELETE'});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not clear text');
+    input.value = '';
+    showSharedText(result);
+    toast('Shared text cleared', 'ok');
+  } catch (error) { toast(error.message || 'Could not clear text', 'err'); }
+}
+
+function updateClearTextButton() {
+  document.getElementById('clearTextBtn').disabled =
+    !document.getElementById('textInput').value && !document.getElementById('receivedText').value;
+}
+
+document.getElementById('textInput').addEventListener('paste', event => {
+  const text = event.clipboardData && event.clipboardData.getData('text/plain');
+  if (!text) return;
+  event.preventDefault();
+  const input = event.currentTarget;
+  input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+  sendText();
+});
+document.getElementById('textInput').addEventListener('input', updateClearTextButton);
+document.getElementById('sendTextBtn').addEventListener('click', sendText);
+document.getElementById('clearTextBtn').addEventListener('click', clearText);
+document.getElementById('copyTextBtn').addEventListener('click', async () => {
+  const field = document.getElementById('receivedText');
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(field.value);
+    } else {
+      field.focus();
+      field.select();
+      if (!document.execCommand('copy')) throw new Error('Copy failed');
+    }
+    toast('Text copied', 'ok');
+  } catch (error) { field.focus(); field.select(); toast('Select and copy the text', 'warn'); }
+});
 
 /* ═══════════════════════════════════════════════════════════════
    EXPIRY CONTROLS
