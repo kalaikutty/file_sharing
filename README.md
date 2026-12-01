@@ -65,7 +65,7 @@ The project was built to solve a common everyday problem: transferring files bet
 - **Multi-file Upload** — Select or drop multiple files at once
 - **One-click Download** — Tap the ⬇️ button on any file to download it instantly
 - **File Delete** — Remove files remotely from either device
-- **Text Sharing** — Paste into the Share Text field to send immediately, or type and select Send text. Connected devices receive the latest text live, can copy it, or clear it on all devices with Clear text.
+- **Text Sharing** — Pasting starts a visible five-second auto-share countdown. Cancel the countdown or turn off auto-share to review the draft, or select Send text to share immediately. Editing or clearing the draft cancels a pending send. Connected devices receive the latest text live, can copy it, or clear it on all devices with Clear text.
 
 Shared text is kept in server memory until replaced or the server stops. Anyone who can access the app can read it; the file expiry setting does not apply to text.
 

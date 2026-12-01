@@ -684,6 +684,11 @@ header{display:flex;align-items:center;justify-content:space-between;
         <div class="panel-body">
           <label class="text-label" for="textInput">Paste text to share</label>
           <textarea class="text-field" id="textInput" maxlength="100000" placeholder="Paste or type text here"></textarea>
+          <label class="text-label"><input id="autoShareText" type="checkbox" checked/> Auto-share pasted text after 5 seconds</label>
+          <div class="text-actions" style="flex-wrap:wrap;align-items:center">
+            <span id="textShareStatus" role="status" aria-live="polite"></span>
+            <button class="text-btn" id="cancelTextShareBtn" type="button" hidden>Cancel</button>
+          </div>
           <div class="text-actions">
             <button class="text-btn" id="sendTextBtn" type="button">Send text</button>
             <button class="text-btn" id="clearTextBtn" type="button" disabled>Clear text</button>
@@ -773,6 +778,7 @@ let expiryMin   = 30;
 let fileCache   = [];   // latest known file list
 let sseConn     = null;
 let textRevision = -1;
+let textShareTimer = null;
 
 /* ═══════════════════════════════════════════════════════════════
    INIT
@@ -890,6 +896,7 @@ async function loadSharedText() {
 }
 
 async function sendText() {
+  cancelTextShare();
   const input = document.getElementById('textInput');
   const text = input.value;
   if (!text.trim()) { toast('Enter text to share', 'warn'); return; }
@@ -908,6 +915,7 @@ async function sendText() {
 }
 
 async function clearText() {
+  cancelTextShare();
   const input = document.getElementById('textInput');
   if (!document.getElementById('receivedText').value) {
     input.value = '';
@@ -929,15 +937,43 @@ function updateClearTextButton() {
     !document.getElementById('textInput').value && !document.getElementById('receivedText').value;
 }
 
+function cancelTextShare() {
+  clearInterval(textShareTimer);
+  textShareTimer = null;
+  document.getElementById('textShareStatus').textContent = '';
+  document.getElementById('cancelTextShareBtn').hidden = true;
+}
+
+function scheduleTextShare() {
+  cancelTextShare();
+  if (!document.getElementById('autoShareText').checked ||
+      !document.getElementById('textInput').value.trim()) return;
+  let secondsLeft = 5;
+  const status = document.getElementById('textShareStatus');
+  status.textContent = `Sharing in ${secondsLeft}s`;
+  document.getElementById('cancelTextShareBtn').hidden = false;
+  textShareTimer = setInterval(() => {
+    secondsLeft -= 1;
+    status.textContent = `Sharing in ${secondsLeft}s`;
+    if (secondsLeft <= 0) sendText();
+  }, 1000);
+}
+
 document.getElementById('textInput').addEventListener('paste', event => {
   const text = event.clipboardData && event.clipboardData.getData('text/plain');
   if (!text) return;
   event.preventDefault();
   const input = event.currentTarget;
   input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
-  sendText();
+  updateClearTextButton();
+  scheduleTextShare();
 });
-document.getElementById('textInput').addEventListener('input', updateClearTextButton);
+document.getElementById('textInput').addEventListener('input', () => {
+  cancelTextShare();
+  updateClearTextButton();
+});
+document.getElementById('autoShareText').addEventListener('change', cancelTextShare);
+document.getElementById('cancelTextShareBtn').addEventListener('click', cancelTextShare);
 document.getElementById('sendTextBtn').addEventListener('click', sendText);
 document.getElementById('clearTextBtn').addEventListener('click', clearText);
 document.getElementById('copyTextBtn').addEventListener('click', async () => {
