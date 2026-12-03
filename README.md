@@ -80,6 +80,8 @@ Shared text is kept in server memory until replaced or the server stops. Anyone 
 - **QR Code Pairing** — Desktop browser shows a QR code; phone scans it to connect in one tap
 - **Copy URL Button** — Tap to copy the server URL to clipboard
 - **LAN Mode** — Works on any shared WiFi network (home, office, hotspot)
+- **Wi-Fi Address Selection** — Detects multiple local IPv4 addresses, including hostname-resolved addresses when there is no default internet route. Choose the Wi-Fi address in the connection panel to update its QR code and copyable link. The server still listens on all IPv4 interfaces.
+- **Manual Address Override** (`--ip`) — Prefer a specific local adapter when automatic detection chooses a VPN or Ethernet address instead of Wi-Fi.
 - **PC Hotspot Mode** (`--hotspot` flag) — PC creates its own WiFi access point so no external router is needed. Phone connects directly to the PC’s hotspot.
 
 ### UI / UX
@@ -159,6 +161,17 @@ python server.py --hotspot
 python server.py --port 8080
 ```
 
+**Choose a Wi-Fi adapter explicitly** (use the PC's actual IPv4 address, not the phone's):
+
+```bash
+python server.py --ip 192.168.1.25
+```
+
+Find that address under the Wi-Fi adapter in `ipconfig` on Windows, or in your
+network settings on macOS/Linux. `--ip` selects the advertised address; it does not
+restrict which interfaces the server listens on. It cannot be combined with `--hotspot`.
+If network addresses change, restart DropBeam to refresh the connection links.
+
 > On Mac/Linux use `python3` if `python` is not found.
 
 ### Step 5 — Connect your phone
@@ -168,6 +181,27 @@ python server.py --port 8080
 1. **Hotspot mode:** go to phone Settings → WiFi → connect to `DropBeam` (password: `dropbeam123`)
 1. Scan the **QR code** shown in the browser with your phone’s camera
 1. Tap the link — the DropBeam interface opens in your phone’s browser
+
+If several connection addresses appear, select the PC's **Wi-Fi IPv4 address**
+in the connection panel before scanning. Ethernet-to-Wi-Fi also works when the
+router permits communication between those devices. File and text transfers do
+not require internet access; folder zipping needs the existing JSZip CDN script
+to have loaded. If no usable address is detected, the page shows a warning instead
+of a localhost QR code; connect the PC to Wi-Fi and restart or use `--ip`.
+
+### Different Wi-Fi networks or mobile data
+
+The local connection link does **not** work between unrelated networks. This
+version deliberately does not add public internet sharing: reliable internet
+access would require authenticated, encrypted access and a reachable server or
+relay to handle router/carrier NAT and firewall restrictions. Do not port-forward
+DropBeam or expose it through a public tunnel: it currently has no authentication
+or built-in HTTPS.
+
+A separately configured trusted private VPN can provide a route between devices.
+If you already use one, select the PC's VPN IPv4 address (or pass it via `--ip`),
+and allow the chosen port in its private-network firewall rules. Reachability
+depends on the VPN configuration; DropBeam does not configure or guarantee it.
 
 ### Step 6 — Transfer files
 
@@ -203,10 +237,27 @@ dropbeam/
 
 ## 🔒 Privacy & Security
 
-- All file transfers happen **100% on your local network** — no data ever reaches the internet
+- By default, file transfers stay on your local network; DropBeam does not upload them to a cloud service
 - No user accounts, no tracking, no analytics
 - Hotspot mode creates an isolated network between just the two devices
 - File expiry ensures sensitive files are automatically removed from disk
+
+Use only a trusted private network. Anyone who can reach the server can read,
+upload, or delete files and shared text; local HTTP traffic is not encrypted.
+Wi-Fi client/guest isolation can prevent devices from reaching each other.
+Only allow Python/DropBeam's chosen TCP port (default `5000`) on trusted private
+networks; do not disable your firewall. No firewall or router settings are changed
+automatically. If you choose a VPN, transfers follow that VPN's routing instead.
+
+## Running the regression tests
+
+```bash
+python -m unittest -v test_server
+```
+
+These cover address discovery, QR/link selection, hotspot connection details,
+and file/text sharing with live events between two simulated browser clients.
+Actual Wi-Fi reachability still depends on the devices' firewall and router.
 
 -----
 
@@ -234,6 +285,10 @@ These are built automatically by GitHub Actions from the source code in this rep
 |`python` not found                |Use `python3` instead                                     |
 |`pip` not found                   |Use `pip3` or `python -m pip`                             |
 |Phone can’t open the link         |Ensure both devices are on the **same WiFi**              |
+|Wrong IP / multiple adapters      |Select the Wi-Fi address in the connection panel, or run with `--ip <PC-WiFi-IPv4>` |
+|Same Wi-Fi but connection blocked |Allow Python/DropBeam on the trusted private network and chosen TCP port; avoid guest Wi-Fi/client isolation |
+|Only localhost / no network found |Connect the PC to Wi-Fi and restart; use `--ip` if automatic discovery misses the adapter |
+|Phone uses mobile data or other Wi-Fi |Local links are not internet links; join the same network or use an independently configured trusted private VPN |
 |Browser doesn’t open automatically|Go to `http://localhost:5000` manually                    |
 |Port already in use               |Run with `--port 8080`                                    |
 |Hotspot fails on Windows          |Run terminal as **Administrator**                         |

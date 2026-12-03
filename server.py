@@ -10,10 +10,12 @@ Usage:
   python server.py              # LAN mode
   python server.py --hotspot    # PC becomes the WiFi hotspot (no router!)
   python server.py --expiry 30  # Files auto-delete after 30 minutes (default: 0 = off)
+  python server.py --ip 192.168.1.25  # Prefer this PC's Wi-Fi adapter
 """
 
 import os, io, sys, json, base64, socket, time, mimetypes, platform
 import subprocess, argparse, threading, queue
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Optional, List
 from flask import Flask, request, jsonify, send_file, abort, Response
@@ -42,6 +44,7 @@ OS = platform.system()
 # ── Session state (set in main()) ─────────────────────────────────────────────
 SERVER_IP   = ""
 BASE_URL    = ""
+CONNECTION_URLS = []  # type: List[str]
 MODE        = "lan"
 EXPIRY_MIN  = DEFAULT_EXPIRY   # 0 = off; can be changed via /settings endpoint
 
@@ -183,13 +186,43 @@ threading.Thread(target=_expiry_watchdog, daemon=True).start()
 # HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_lan_ip() -> str:
+def get_lan_ips() -> List[str]:
+    candidates = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
+            candidates.append(s.getsockname()[0])
+    except OSError as exc:
+        app.logger.info("Default route unavailable: %s", exc)
+    try:
+        candidates.extend(
+            info[4][0] for info in
+            socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        )
+    except OSError as exc:
+        app.logger.warning("Could not resolve local network addresses: %s", exc)
+
+    addresses = []
+    for candidate in candidates:
+        ip = IPv4Address(candidate)
+        if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
+            if candidate not in addresses:
+                addresses.append(candidate)
+    return addresses
+
+def local_ipv4(value: str) -> str:
+    try:
+        ip = IPv4Address(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Use a local IPv4 address, e.g. 192.168.1.25") from exc
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        raise argparse.ArgumentTypeError("Use the PC's Wi-Fi/Ethernet IPv4 address, not localhost")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((str(ip), 0))
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"Address is not available on this PC: {ip}") from exc
+    return str(ip)
 
 def make_safe_filename(original: str) -> str:
     safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in original)
@@ -228,9 +261,20 @@ def build_file_record(p: Path) -> Optional[dict]:
 
 @app.route("/qr")
 def get_qr():
+    urls = CONNECTION_URLS
+    current_url = request.host_url.rstrip("/")
+    url = request.args.get("url")
+    if url is not None and url not in urls:
+        return jsonify({"error": "Select one of this PC's connection URLs"}), 400
+    url = url or (current_url if current_url in urls else BASE_URL)
+    warning = ""
+    if not urls:
+        warning = "No network address found. Connect this PC to Wi-Fi, then restart DropBeam or use --ip."
     return jsonify({
-        "qr":   make_qr_b64(BASE_URL),
-        "url":  BASE_URL,
+        "qr":   make_qr_b64(url) if url and urls else "",
+        "url":  url if urls else "",
+        "urls": urls,
+        "warning": warning,
         "mode": MODE,
         "ssid": HOTSPOT_SSID if MODE == "hotspot" else "",
         "pass": HOTSPOT_PASS if MODE == "hotspot" else "",
@@ -591,6 +635,9 @@ header{display:flex;align-items:center;justify-content:space-between;
   cursor:pointer;font-family:var(--mono);font-size:.68rem;color:var(--accent);
   text-align:left;word-break:break-all;transition:background .2s}
 .qr-url:hover{background:rgba(0,200,130,0.08)}
+.network-select{width:100%;margin-top:11px;padding:8px;background:var(--surface2);
+  color:var(--accent);border:1px solid var(--border);border-radius:8px;font-family:var(--mono)}
+.network-help{font-size:.74rem;line-height:1.6;color:var(--muted);margin-top:12px;text-align:left}
 .stats-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .stat-card{background:var(--surface);border:1px solid var(--border);
   border-radius:12px;padding:14px;text-align:center}
@@ -738,6 +785,17 @@ header{display:flex;align-items:center;justify-content:space-between;
           <div class="qr-url" onclick="copyUrl()">
             <span id="qrUrlTxt" style="flex:1">—</span><span>📋</span>
           </div>
+          <label class="qr-hint" for="networkSelect">Connection address (choose your Wi-Fi adapter)</label>
+          <select class="network-select" id="networkSelect" disabled></select>
+          <div class="network-help" id="networkWarning" role="status"></div>
+          <div class="network-help">
+            Connect both devices to the same Wi-Fi, then scan or open this link.
+            Internet is not needed for file or text transfers.
+            If it will not open, allow DropBeam/Python through the firewall on your trusted
+            private network. Guest Wi-Fi or client isolation may block sharing.
+            Different Wi-Fi or mobile data cannot use this local link.
+            Only share on trusted networks; anyone who can reach this app can access its files and text.
+          </div>
         </div>
       </div>
 
@@ -783,14 +841,46 @@ let textShareTimer = null;
 /* ═══════════════════════════════════════════════════════════════
    INIT
 ═══════════════════════════════════════════════════════════════ */
+async function loadConnection(url) {
+  const response = await fetch('/qr' + (url ? '?url=' + encodeURIComponent(url) : ''));
+  if (!response.ok) throw new Error('Could not load connection details. Reload the page to retry.');
+  const data = await response.json();
+  serverUrl = data.url;
+  const image = document.getElementById('qrImg');
+  if (data.qr) image.src = data.qr;
+  else image.removeAttribute('src');
+  image.parentElement.style.display = data.qr ? 'inline-block' : 'none';
+  document.getElementById('qrUrlTxt').textContent = data.url || 'No Wi-Fi address available';
+  document.getElementById('headerUrl').textContent = data.url.replace('http://', '') || 'Local only';
+  document.getElementById('networkWarning').textContent = data.warning;
+  const select = document.getElementById('networkSelect');
+  select.replaceChildren();
+  data.urls.forEach(address => select.add(new Option(address, address)));
+  select.value = data.url;
+  select.disabled = data.urls.length < 2;
+  if (!data.qr && data.url) {
+    document.getElementById('networkWarning').textContent =
+      'QR code unavailable. Open the displayed link on the other device.';
+  }
+  return data;
+}
+
 async function init() {
   // Fetch QR + mode info
   try {
-    const data = await fetch('/qr').then(r => r.json());
-    serverUrl = data.url;
-    if (data.qr) document.getElementById('qrImg').src = data.qr;
-    document.getElementById('qrUrlTxt').textContent  = data.url;
-    document.getElementById('headerUrl').textContent = data.url.replace('http://','');
+    const data = await loadConnection();
+    const select = document.getElementById('networkSelect');
+    select.addEventListener('change', async function() {
+      select.disabled = true;
+      try {
+        await loadConnection(select.value);
+      } catch (e) {
+        select.value = serverUrl;
+        toast(e.message, 'err');
+      } finally {
+        select.disabled = select.options.length < 2;
+      }
+    });
 
     const badge = document.getElementById('modeBadge');
     if (data.mode === 'hotspot') {
@@ -802,10 +892,14 @@ async function init() {
       document.getElementById('bannerPass').textContent = data.pass;
       document.getElementById('qrHint').textContent = 'Join WiFi above first, then scan';
     } else {
-      badge.textContent = '🌐 LAN';
+      badge.textContent = '🌐 WI-FI / LAN';
       badge.className   = 'mode-badge lan';
     }
-  } catch(e) { console.error('init qr', e); }
+  } catch(e) {
+    console.error('init qr', e);
+    document.getElementById('networkWarning').textContent = e.message;
+    toast(e.message, 'err');
+  }
 
   // Fetch current expiry setting from server
   try {
@@ -1307,9 +1401,26 @@ async function delFile(id) {
   // SSE handles removal from UI
 }
 
-function copyUrl() {
-  navigator.clipboard && serverUrl && navigator.clipboard.writeText(serverUrl)
-    .then(()=>toast('📋 URL copied!','ok')).catch(()=>{});
+async function copyUrl() {
+  if (!serverUrl) {
+    toast('Connect this PC to Wi-Fi and restart DropBeam first', 'warn');
+    return;
+  }
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(serverUrl);
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(document.getElementById('qrUrlTxt'));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      if (!document.execCommand('copy')) throw new Error('Copy failed');
+    }
+    toast('URL copied!', 'ok');
+  } catch (error) {
+    toast('Could not copy the link. Select it and copy manually.', 'warn');
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1354,11 +1465,14 @@ init();
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    global SERVER_IP, BASE_URL, MODE, EXPIRY_MIN
+    global SERVER_IP, BASE_URL, CONNECTION_URLS, MODE, EXPIRY_MIN
 
     parser = argparse.ArgumentParser(description="DropBeam v3")
-    parser.add_argument("--hotspot", action="store_true",
-                        help="PC creates its own WiFi hotspot (no router needed)")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--hotspot", action="store_true",
+                         help="PC creates its own WiFi hotspot (no router needed)")
+    network.add_argument("--ip", type=local_ipv4,
+                         help="Prefer this PC's Wi-Fi/Ethernet IPv4 address for the QR/link")
     parser.add_argument("--port",   type=int, default=PORT)
     parser.add_argument("--expiry", type=int, default=0,
                         help="Auto-delete files after N minutes (0 = off, UI can override)")
@@ -1375,21 +1489,34 @@ def main():
     print(f"  ✅  Folder upload   (client-side JSZip)")
     print(f"  ═══════════════════════════════════════════════════")
 
+    addresses = get_lan_ips()
     if args.hotspot:
         MODE = "hotspot"
         print(f"  📡  Mode: HOTSPOT")
         ip = HOTSPOT_MGR.start()
-        SERVER_IP = ip if ip else get_lan_ip()
+        if ip:
+            addresses = [ip] + [address for address in get_lan_ips() if address != ip]
         if not ip: MODE = "lan"
     else:
         MODE      = "lan"
-        SERVER_IP = get_lan_ip()
-        print(f"  🌐  Mode: LAN")
+        if args.ip:
+            addresses = [args.ip] + [address for address in addresses if address != args.ip]
+        print(f"  🌐  Mode: WI-FI / LAN (same network, no internet needed)")
 
+    SERVER_IP = addresses[0] if addresses else "127.0.0.1"
     BASE_URL = f"http://{SERVER_IP}:{port}"
+    CONNECTION_URLS = [f"http://{address}:{port}" for address in addresses]
     print(f"  ─────────────────────────────────────────────────────")
     print(f"  🖥️   Desktop : http://localhost:{port}")
-    print(f"  📱  Mobile  : {BASE_URL}")
+    for url in CONNECTION_URLS:
+        print(f"  📱  Connect : {url}")
+    if not CONNECTION_URLS:
+        print("  WARNING: No network address found. Only this PC can connect.")
+        print("  Connect to Wi-Fi and restart, or specify its address using --ip.")
+    print("  Choose the Wi-Fi address in the browser if more than one is listed.")
+    print("  Allow Python/DropBeam in your firewall on trusted private networks.")
+    print("  Local links do not work over different Wi-Fi networks or mobile data.")
+    print("  No login or HTTPS: use trusted networks only; do not port-forward this app.")
     if MODE == "hotspot":
         print(f"  📡  WiFi    : {HOTSPOT_SSID}  /  {HOTSPOT_PASS}")
     print(f"  ─────────────────────────────────────────────────────")
